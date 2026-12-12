@@ -167,7 +167,7 @@ trigger:
 
 ## Requirements
 
-- **Home Assistant** 2024.11.0 or newer (go2rtc built-in)
+- **Home Assistant** 2026.12.0 or newer (config-entry-scoped device registry APIs)
 - **HACS** installed for easy installation
 - **Network**: NVR must be reachable from HA on ports 80/443 (HTTP/HTTPS) and 554 (RTSP)
 - **HTTPS on HA** required for two-way audio (browser microphone needs secure context)
@@ -211,6 +211,19 @@ This integration uses the domain `reolink_nvr`, which does **not** conflict with
 ## Contributing
 
 Contributions are welcome! Please open an issue or pull request on [GitHub](https://github.com/dsorlov/reolinknvr).
+
+Run the startup regression tests with Python 3.14:
+
+```sh
+python3.14 -m venv .venv
+.venv/bin/python -m pip install -r tests/requirements.txt
+.venv/bin/python -m pytest -q tests/ -o asyncio_default_fixture_loop_scope=function
+```
+
+The tests use Home Assistant's real device registry with mocked NVR discovery
+to check 15 channels across all five affected platforms, cached and uncached
+startup, and frontend registration without event-loop filesystem I/O. Live NVR
+availability and startup logs still require verification after a cold HA restart.
 
 ## License
 

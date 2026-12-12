@@ -6,10 +6,12 @@ import logging
 import os
 
 import voluptuous as vol
-
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, ServiceCall
-from homeassistant.helpers import config_validation as cv, entity_registry as er
+from homeassistant.helpers import config_validation as cv
+from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers import entity_registry as er
+from homeassistant.loader import async_get_integration
 
 from .const import DOMAIN, PLATFORMS
 from .coordinator import ReolinkNvrCoordinator
@@ -135,6 +137,16 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     hass.data[DOMAIN][entry.entry_id] = coordinator
 
+    device_registry = dr.async_get(hass)
+    device_registry.async_get_or_create(
+        config_entry_id=entry.entry_id,
+        identifiers={(DOMAIN, coordinator.nvr_serial)},
+        name=coordinator.nvr_name,
+        manufacturer="Reolink",
+        model=coordinator.nvr_model,
+        sw_version=coordinator.nvr_sw_version,
+    )
+
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
 
     entry.async_on_unload(entry.add_update_listener(_async_update_listener))
@@ -158,42 +170,39 @@ async def _async_update_listener(hass: HomeAssistant, entry: ConfigEntry) -> Non
     await hass.config_entries.async_reload(entry.entry_id)
 
 
+def _get_frontend_files(www_dir: str) -> list[str]:
+    """Find bundled frontend cards in the executor."""
+    return [
+        card_file
+        for card_file in (
+            "reolink-camera-card.js",
+            "reolink-camera-grid-card.js",
+            "reolink-ptz-feature.js",
+        )
+        if os.path.isfile(os.path.join(www_dir, card_file))
+    ]
+
+
 async def _async_register_frontend(hass: HomeAssistant) -> None:
     """Register custom frontend cards."""
     from homeassistant.components.frontend import add_extra_js_url
     from homeassistant.components.http import StaticPathConfig
 
     www_dir = os.path.join(os.path.dirname(__file__), "www")
-    if not os.path.isdir(www_dir):
+    card_files = await hass.async_add_executor_job(_get_frontend_files, www_dir)
+    if not card_files:
         return
 
-    # Read version for cache-busting query parameter
-    from .const import DOMAIN  # noqa: F811
-
-    manifest_path = os.path.join(os.path.dirname(__file__), "manifest.json")
-    version = ""
-    try:
-        import json
-
-        with open(manifest_path) as f:
-            version = json.load(f).get("version", "")
-    except Exception:
-        pass
-
-    card_files = [
-        "reolink-camera-card.js",
-        "reolink-camera-grid-card.js",
-        "reolink-ptz-feature.js",
-    ]
+    integration = await async_get_integration(hass, DOMAIN)
+    version = integration.version
 
     paths_to_register: list[StaticPathConfig] = []
     for card_file in card_files:
         card_path = os.path.join(www_dir, card_file)
-        if os.path.isfile(card_path):
-            url_path = f"/reolink_nvr/{card_file}"
-            paths_to_register.append(
-                StaticPathConfig(url_path, card_path, cache_headers=False)
-            )
+        url_path = f"/reolink_nvr/{card_file}"
+        paths_to_register.append(
+            StaticPathConfig(url_path, card_path, cache_headers=False)
+        )
 
     if paths_to_register:
         await hass.http.async_register_static_paths(paths_to_register)

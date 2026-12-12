@@ -5,6 +5,27 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.2] - 2026-12-13
+
+### Fixed
+
+- Camera entities failing to register on recent Home Assistant builds because of deprecated `via_device` handling. Register the parent NVR before platform setup and link channel devices using `DeviceInfo.via_device_id` in the shared entity base, covering cameras, buttons, numbers, selects, and switches without changing entity unique IDs.
+- Blocking filesystem I/O during frontend registration. Use Home Assistant's loaded integration version instead of opening the manifest, and check bundled card files in the executor.
+- Missing frontend assets are no longer injected into the frontend.
+
+### Changed
+
+- **Requires Home Assistant 2026.12.0 or newer** for config-entry-scoped device registry APIs. Users on older Home Assistant versions must upgrade before installing this release.
+
+### Added
+
+- Seven regression tests using Home Assistant 2026.12.2 on Python 3.14, covering 15 channels across all five affected platforms, cached and uncached startup, and nonblocking frontend registration.
+
+### Upgrade Notes
+
+- Restart Home Assistant after updating. Existing NVR and camera identifiers are preserved; removing or re-adding the integration is not required.
+- Local regression tests passed. Confirm live camera availability and the absence of registration, `via_device`, and blocking-I/O warnings after a cold restart on your Home Assistant instance.
+
 ## [1.2.1] - 2026-04-06
 
 ### Fixed
@@ -141,6 +162,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Reolink RLN8 (expected)
 - Any Reolink NVR with HTTP JSON API support
 
+[1.2.2]: https://github.com/dsorlov/reolinknvr/releases/tag/v1.2.2
 [1.1.5]: https://github.com/dsorlov/reolinknvr/releases/tag/v1.1.5
 [1.1.4]: https://github.com/dsorlov/reolinknvr/releases/tag/v1.1.4
 [1.1.3]: https://github.com/dsorlov/reolinknvr/releases/tag/v1.1.3

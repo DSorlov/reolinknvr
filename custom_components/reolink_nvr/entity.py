@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
-from homeassistant.helpers.device_registry import DeviceInfo
+from homeassistant.helpers.device_registry import (
+    DeviceInfo,
+    async_get_device_id_by_identifier,
+)
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import DOMAIN
@@ -27,7 +30,11 @@ class ReolinkNvrEntity(CoordinatorEntity[ReolinkNvrCoordinator]):
             name=self._channel_name,
             manufacturer="Reolink",
             model=self._channel_model,
-            via_device=(DOMAIN, coordinator.nvr_serial),
+            via_device_id=async_get_device_id_by_identifier(
+                coordinator.hass,
+                (DOMAIN, coordinator.nvr_serial),
+                config_entry_id=coordinator.config_entry.entry_id,
+            ),
         )
 
     @property
