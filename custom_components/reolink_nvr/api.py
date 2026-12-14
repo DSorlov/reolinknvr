@@ -7,8 +7,11 @@ not supported, HTTPS self-signed cert issues).
 
 from __future__ import annotations
 
+import asyncio
+import json
 import logging
 import ssl
+from time import monotonic
 from typing import Any
 
 import aiohttp
@@ -49,6 +52,11 @@ class ReolinkNvrApi:
         self._port = port
         self._use_https = use_https
         self._token: str | None = None
+        self._token_expires_at = 0.0
+        self._token_generation = 0
+        self._login_lock = asyncio.Lock()
+        self._snapshot_semaphore = asyncio.Semaphore(4)
+        self._snapshot_warning_at = float("-inf")
         self._session: aiohttp.ClientSession | None = None
 
         # NVR info (populated after login)
@@ -117,19 +125,51 @@ class ReolinkNvrApi:
         self, cmd: str, param: dict[str, Any] | None = None, action: int = 0
     ) -> list[dict[str, Any]]:
         """Make a single API call to the NVR."""
-        session = await self._ensure_session()
-        url = f"{self._base_url}/cgi-bin/api.cgi?cmd={cmd}"
-        if self._token:
-            url += f"&token={self._token}"
-
-        body = [{"cmd": cmd, "action": action, "param": param or {}}]
-
         try:
-            async with session.post(url, json=body) as resp:
-                text = await resp.text()
-                import json as json_mod
-
-                return json_mod.loads(text)
+            authenticated = cmd not in ("Login", "Logout")
+            if authenticated:
+                await self.login()
+            session = await self._ensure_session()
+            body = [{"cmd": cmd, "action": action, "param": param or {}}]
+            for attempt in range(2):
+                generation = self._token_generation
+                params = {"cmd": cmd}
+                if self._token and cmd != "Login":
+                    params["token"] = self._token
+                async with session.post(
+                    f"{self._base_url}/cgi-bin/api.cgi", params=params, json=body
+                ) as resp:
+                    text = await resp.text()
+                    auth_error = resp.status in (401, 403)
+                    result = [] if auth_error else json.loads(text)
+                    if not auth_error:
+                        if (
+                            not isinstance(result, list)
+                            or not result
+                            or not all(isinstance(item, dict) for item in result)
+                        ):
+                            raise ReolinkNvrApiError(f"Invalid response for {cmd}")
+                        auth_error = self._is_auth_error(result)
+                    if not auth_error:
+                        resp.raise_for_status()
+                if auth_error:
+                    if authenticated and attempt == 0:
+                        await self.login(_generation=generation)
+                        continue
+                    raise ReolinkAuthError(
+                        f"Authentication failed for {cmd} on {self._host}"
+                    )
+                for item in result:
+                    if item.get("code") != 0:
+                        error_type = (
+                            ReolinkAuthError if cmd == "Login" else ReolinkNvrApiError
+                        )
+                        raise error_type(
+                            f"{cmd} failed on {self._host}: {item.get('error', {})}"
+                        )
+                return result
+        except ReolinkNvrApiError:
+            raise
         except aiohttp.ClientError as err:
             raise ReolinkConnectionError(
                 f"Connection error to {self._host}: {err}"
@@ -139,20 +179,56 @@ class ReolinkNvrApi:
                 f"API error for {cmd} on {self._host}: {err}"
             ) from err
 
-    async def login(self) -> None:
-        """Authenticate with the NVR and get a session token."""
-        result = await self._api_call(
-            "Login",
-            {"User": {"userName": self._username, "password": self._password}},
-        )
+    @staticmethod
+    def _is_auth_error(result: Any) -> bool:
+        """Recognize expired or invalid sessions in JSON responses."""
+        if isinstance(result, dict):
+            result = [result]
+        if not isinstance(result, list):
+            return False
+        for item in result:
+            if not isinstance(item, dict):
+                continue
+            error = item.get("error", {})
+            if not isinstance(error, dict):
+                continue
+            detail = str(error.get("detail", "")).lower()
+            if (
+                error.get("rspCode") in (-6, "-6")
+                or "please login first" in detail
+                or "token" in detail
+            ):
+                return True
+        return False
 
-        resp = result[0]
-        if resp.get("code") != 0:
-            error = resp.get("error", {})
-            detail = error.get("detail", "unknown")
-            raise ReolinkAuthError(f"Login failed for {self._host}: {detail}")
-
-        self._token = resp["value"]["Token"]["name"]
+    async def login(self, *, _generation: int | None = None) -> None:
+        """Obtain a fresh token once, sharing renewal across concurrent callers."""
+        async with self._login_lock:
+            if (
+                self._token
+                and monotonic() < self._token_expires_at
+                and (_generation is None or _generation != self._token_generation)
+            ):
+                return
+            self._token_expires_at = 0.0
+            result = await self._api_call(
+                "Login",
+                {"User": {"userName": self._username, "password": self._password}},
+            )
+            try:
+                token = result[0]["value"]["Token"]
+                lease = float(token.get("leaseTime", 3600))
+                name = token["name"]
+                if not isinstance(name, str) or not name or not lease > 0:
+                    raise ValueError("Invalid token or lease")
+            except (KeyError, TypeError, ValueError) as err:
+                raise ReolinkAuthError(
+                    f"Invalid Login response from {self._host}"
+                ) from err
+            self._token = name
+            self._token_expires_at = monotonic() + lease - min(60, lease * 0.1)
+            self._token_generation += 1
+            _LOGGER.debug("Authenticated with Reolink NVR %s", self._host)
 
     async def logout(self) -> None:
         """Log out and close the session."""
@@ -162,6 +238,7 @@ class ReolinkNvrApi:
             except Exception:
                 _LOGGER.debug("Error during logout", exc_info=True)
             self._token = None
+            self._token_expires_at = 0.0
 
         if self._session and not self._session.closed:
             await self._session.close()
@@ -340,6 +417,8 @@ class ReolinkNvrApi:
                     self.channels[ch].name = ch_status.get(
                         "name", self.channels[ch].name
                     )
+        except ReolinkAuthError:
+            raise
         except Exception:
             _LOGGER.debug("Error refreshing channel status", exc_info=True)
 
@@ -363,6 +442,8 @@ class ReolinkNvrApi:
             try:
                 result = await self._api_call("GetMdState", {"channel": ch})
                 state["motion"] = result[0]["value"].get("state", 0) == 1
+            except ReolinkAuthError:
+                raise
             except Exception:
                 pass
 
@@ -379,6 +460,8 @@ class ReolinkNvrApi:
                 # Doorbell ring — exposed as 'visitor' on supported cameras
                 if ch_info.is_doorbell and isinstance(ai.get("visitor"), dict):
                     state["doorbell"] = ai["visitor"].get("alarm_state", 0) == 1
+            except ReolinkAuthError:
+                raise
             except Exception:
                 pass
 
@@ -418,17 +501,56 @@ class ReolinkNvrApi:
 
     async def get_snapshot(self, channel: int) -> bytes | None:
         """Get a JPEG snapshot from a channel."""
-        session = await self._ensure_session()
-        url = f"{self._base_url}/cgi-bin/api.cgi?cmd=Snap&channel={channel}&rs=flushbuf"
-        if self._token:
-            url += f"&token={self._token}"
-
         try:
-            async with session.get(url) as resp:
-                if resp.status == 200:
-                    return await resp.read()
-        except Exception:
-            _LOGGER.debug("Error getting snapshot for ch %d", channel, exc_info=True)
+            async with self._snapshot_semaphore:
+                await self.login()
+                session = await self._ensure_session()
+                for attempt in range(2):
+                    generation = self._token_generation
+                    params = {
+                        "cmd": "Snap",
+                        "channel": channel,
+                        "rs": "flushbuf",
+                        "token": self._token,
+                    }
+                    async with session.get(
+                        f"{self._base_url}/cgi-bin/api.cgi", params=params
+                    ) as resp:
+                        body = await resp.read()
+                        content_type = resp.headers.get("Content-Type", "").lower()
+                        if (
+                            resp.status == 200
+                            and body
+                            and (
+                                content_type.startswith("image/")
+                                or body.startswith(b"\xff\xd8")
+                            )
+                        ):
+                            return body
+                        try:
+                            auth_error = self._is_auth_error(json.loads(body))
+                        except (ValueError, UnicodeDecodeError):
+                            detail = body.decode("utf-8", errors="replace").lower()
+                            auth_error = (
+                                "please login first" in detail or "token" in detail
+                            )
+                        auth_error = auth_error or resp.status in (401, 403)
+                    if auth_error and attempt == 0:
+                        await self.login(_generation=generation)
+                        continue
+                    raise ReolinkNvrApiError(
+                        "Snapshot response was not a successful image"
+                    )
+        except (ReolinkNvrApiError, aiohttp.ClientError, TimeoutError) as err:
+            now = monotonic()
+            if now - self._snapshot_warning_at >= 60:
+                self._snapshot_warning_at = now
+                _LOGGER.warning(
+                    "Error getting snapshot for ch %d on %s: %s",
+                    channel,
+                    self._host,
+                    err,
+                )
         return None
 
 

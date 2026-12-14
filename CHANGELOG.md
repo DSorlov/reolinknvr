@@ -5,6 +5,27 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.3] - 2026-12-14
+
+### Fixed
+
+- Snapshots and motion/AI polling failing after the NVR session token expires. Renew tokens before their lease expires and retry once after an authentication failure, with a shared login lock to prevent duplicate renewals during concurrent requests.
+- Authentication errors being returned as successful API responses or silently swallowed during polling. Failed commands now raise API errors, and exhausted authentication failures reach Home Assistant's reauthentication handling.
+- Camera thumbnails receiving JSON error responses instead of images. Snapshots now require an image content type or JPEG signature, return no image on failure, and log warnings at most once per minute per NVR.
+
+### Changed
+
+- Limit snapshot requests to four concurrent requests per NVR to reduce load when opening multi-camera dashboards.
+
+### Added
+
+- 23 regression tests covering simulated token expiry beyond two hours, concurrent 15-camera snapshots with polling, proactive renewal, authentication error variants, retry limits, and snapshot response validation.
+
+### Upgrade Notes
+
+- Restart Home Assistant after updating. Removing or re-adding the integration is not required.
+- All 30 local regression tests passed. Live NVR operation beyond two hours and dashboard recovery after token revocation still require hardware verification.
+
 ## [1.2.2] - 2026-12-13
 
 ### Fixed
